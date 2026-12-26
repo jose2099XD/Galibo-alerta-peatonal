@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">Alerta Peatonal</string>
-    <string name="phase0_title">Alerta Peatonal — Gate 0</string>
-    <string name="phase0_status_waiting">Esperando verificación de modelo en assets…</string>
-    <string name="phase0_btn_run">Probar Inferencia en Vacío</string>
+    <string name="phase1_title">Alerta Peatonal — Gate 1</string>
+    <string name="phase1_status_waiting">Iniciando perfilado de 4 GB RAM y cámara…</string>
+    <string name="phase1_btn_toggle">Iniciar / Detener Cámara</string>
 </resources>

@@ -1,123 +1,213 @@
 package com.alerta.peatonal.ui
 
+import android.Manifest
 import android.app.ActivityManager
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Debug
 import android.os.SystemClock
 import android.util.Log
 import android.widget.Button
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import com.alerta.peatonal.R
-import com.google.ai.edge.litert.Accelerator
-import com.google.ai.edge.litert.CompiledModel
-import java.io.FileNotFoundException
+import com.alerta.peatonal.data.hardware.DeviceProfiler
+import com.alerta.peatonal.data.vision.CameraController
+import com.alerta.peatonal.data.vision.InferenceResult
+import com.alerta.peatonal.data.vision.LiteRtDetector
+import com.alerta.peatonal.domain.model.DeviceProfileResult
+import java.util.concurrent.Executors
 
 /**
- * Fase 0 (Gate 0): Verifica carga del modelo .tflite desde assets sin copiar al Java Heap
- * y mide una inferencia en vacío en CPU XNNPACK.
+ * Fase 1 (Gate 1): Pipeline continuo Cámara RGBA -> LiteRT Zero-Alloc en 4 GB RAM.
+ * Valida Total PSS <= 155 MB, rotación vertical y ausencia de serrucho de GC.
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var tvStatus: TextView
-    private lateinit var btnRunDummy: Button
+    private lateinit var btnTogglePipeline: Button
+
+    private val initExecutor = Executors.newSingleThreadExecutor()
+    private var detector: LiteRtDetector? = null
+    private var cameraController: CameraController? = null
+    private var profileResult: DeviceProfileResult? = null
+    private var modelAssetName: String? = null
+
+    @Volatile
+    private var isRunning = false
+    private var frameCount = 0L
+    private var lastUiUpdateMs = 0L
+
+    private val requestCameraPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startPipeline()
+        } else {
+            tvStatus.text = "Permiso de cámara denegado. Habilítalo en Ajustes para Gate 1."
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         tvStatus = findViewById(R.id.tvStatus)
-        btnRunDummy = findViewById(R.id.btnRunDummy)
+        btnTogglePipeline = findViewById(R.id.btnTogglePipeline)
 
-        btnRunDummy.setOnClickListener {
-            runGate0Check()
+        btnTogglePipeline.setOnClickListener {
+            if (isRunning) {
+                stopPipeline()
+                tvStatus.text = "Pipeline detenido."
+            } else {
+                ensurePermissionAndStart()
+            }
         }
 
-        runGate0Check()
+        ensurePermissionAndStart()
     }
 
-    private fun runGate0Check() {
+    private fun ensurePermissionAndStart() {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (granted) {
+            startPipeline()
+        } else {
+            requestCameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun startPipeline() {
+        if (isRunning) return
         val modelAsset = resolveModelAsset()
         if (modelAsset == null) {
-            val msg = buildString {
+            tvStatus.text = buildString {
                 appendLine("FALTA MODELO EN ASSETS")
-                appendLine("1. Ejecuta ml/notebooks/mock_export_colab.ipynb en Google Colab.")
-                appendLine("2. Copia mock_320_int8.tflite a android/app/src/main/assets/")
-                appendLine("3. Recompila y presiona el botón.")
+                appendLine("Copia mock_320_int8.tflite o detector_320_int8.tflite")
+                appendLine("en android/app/src/main/assets/")
             }
-            tvStatus.text = msg
-            Log.w(TAG, msg)
             return
         }
 
-        var compiledModel: CompiledModel? = null
-        try {
-            // Verificar que el .tflite no está comprimido en el APK (noCompress += "tflite")
-            val afd = assets.openFd(modelAsset)
-            val modelBytes = afd.length
-            afd.close()
+        modelAssetName = modelAsset
+        isRunning = true
+        tvStatus.text = "Perfilando hardware 4 GB RAM (2 vs 4 hilos)…"
 
-            val tLoadStart = SystemClock.elapsedRealtimeNanos()
-            val options = CompiledModel.Options(Accelerator.CPU)
-            compiledModel = CompiledModel.create(assets, modelAsset, options)
-            val loadMs = (SystemClock.elapsedRealtimeNanos() - tLoadStart) / 1_000_000.0
+        initExecutor.execute {
+            try {
+                val profiler = DeviceProfiler(applicationContext)
+                val profile = profiler.profile(modelAsset)
+                val det = LiteRtDetector(
+                    context = applicationContext,
+                    modelAssetPath = modelAsset,
+                    numThreads = profile.optimalThreads
+                )
+                val cam = CameraController(
+                    context = applicationContext,
+                    detector = det,
+                    initialIntervalMs = profile.selectedProfile.intervalMs,
+                    onResult = { res, lensBlocked -> onInferenceFrame(res, lensBlocked) }
+                )
 
-            val inputBuffers = compiledModel.createInputBuffers()
-            val outputBuffers = compiledModel.createOutputBuffers()
-
-            // Tensor estático [1, 320, 320, 3] en vacío para verificación de Gate 0
-            val dummyInput = FloatArray(INPUT_SIZE * INPUT_SIZE * 3)
-            inputBuffers[0].writeFloat(dummyInput)
-
-            val tInferStart = SystemClock.elapsedRealtimeNanos()
-            compiledModel.run(inputBuffers, outputBuffers)
-            val inferMs = (SystemClock.elapsedRealtimeNanos() - tInferStart) / 1_000_000.0
-
-            val outFloats = outputBuffers[0].readFloat()
-            inputBuffers.forEach { it.close() }
-            outputBuffers.forEach { it.close() }
-
-            val memInfo = ActivityManager.MemoryInfo()
-            (getSystemService(ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(memInfo)
-            val pssMb = Debug.getPss() / 1024.0
-
-            val report = buildString {
-                appendLine("GATE 0 OK")
-                appendLine("Modelo: $modelAsset (${"%.2f".format(modelBytes / (1024.0 * 1024.0))} MB)")
-                appendLine("Carga mmap LiteRT CPU: ${"%.1f".format(loadMs)} ms")
-                appendLine("Inferencia en vacío: ${"%.1f".format(inferMs)} ms")
-                appendLine("Salida floats: ${outFloats.size}")
-                appendLine("PSS proceso: ${"%.1f".format(pssMb)} MB")
-                appendLine("RAM disp. sistema: ${memInfo.availMem / (1024 * 1024)} / ${memInfo.totalMem / (1024 * 1024)} MB")
+                runOnUiThread {
+                    if (!isRunning || isDestroyed) {
+                        cam.stop()
+                        det.close()
+                        return@runOnUiThread
+                    }
+                    profileResult = profile
+                    detector = det
+                    cameraController = cam
+                    cam.start(this) { err ->
+                        tvStatus.text = "Error CameraX: ${err.message}"
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error iniciando pipeline Fase 1", e)
+                runOnUiThread {
+                    isRunning = false
+                    tvStatus.text = "Error init: ${e.javaClass.simpleName}: ${e.message}"
+                }
             }
-
-            tvStatus.text = report
-            Log.i(TAG, report)
-        } catch (e: FileNotFoundException) {
-            val err = "Asset no encontrado o comprimido en APK (revisar noCompress): ${e.message}"
-            tvStatus.text = err
-            Log.e(TAG, err, e)
-        } catch (e: Exception) {
-            val err = "Error ejecutando Gate 0: ${e.javaClass.simpleName}: ${e.message}"
-            tvStatus.text = err
-            Log.e(TAG, err, e)
-        } finally {
-            compiledModel?.close()
         }
+    }
+
+    private fun onInferenceFrame(result: InferenceResult, lensBlocked: Boolean) {
+        frameCount++
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastUiUpdateMs < UI_THROTTLE_MS) return
+        lastUiUpdateMs = now
+
+        val profile = profileResult ?: return
+        val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val pssMb = Debug.getPss() / 1024.0
+        val availMb = memInfo.availMem / (1024L * 1024L)
+
+        val topSummary = if (lensBlocked) {
+            "LENTE CUBIERTO (inferencia pausada)"
+        } else if (result.count > 0) {
+            val d = result.detections[0]
+            "cls=${d.classId} score=${"%.2f".format(d.score)} " +
+                "[${"%.2f".format(d.x1)},${"%.2f".format(d.y1)}-${"%.2f".format(d.x2)},${"%.2f".format(d.y2)}]"
+        } else {
+            "Sin detecciones"
+        }
+
+        val text = buildString {
+            appendLine("GATE 1 — PIPELINE ZERO-ALLOC ACTIVO")
+            appendLine("Modelo: $modelAssetName | Frames: $frameCount")
+            appendLine("Perfil: ${profile.selectedProfile} (${profile.optimalThreads}T, ${profile.selectedProfile.intervalMs}ms)")
+            appendLine("Warmup: 2T=${"%.1f".format(profile.latency2ThreadsMs)}ms | 4T=${"%.1f".format(profile.latency4ThreadsMs)}ms")
+            appendLine("PSS: ${"%.1f".format(pssMb)} MB | Avail: $availMb / ${profile.totalMemMb} MB")
+            appendLine(
+                "e2e=${"%.1f".format(result.totalMs)}ms " +
+                    "(pre=${"%.1f".format(result.preprocessMs)}, " +
+                    "inf=${"%.1f".format(result.inferMs)}, " +
+                    "nms=${"%.1f".format(result.parseMs)})"
+            )
+            appendLine("Detecciones: ${result.count} | Top: $topSummary")
+        }
+
+        runOnUiThread {
+            if (isRunning) {
+                tvStatus.text = text
+            }
+        }
+    }
+
+    private fun stopPipeline() {
+        isRunning = false
+        cameraController?.stop()
+        cameraController = null
+        detector?.close()
+        detector = null
+    }
+
+    override fun onDestroy() {
+        stopPipeline()
+        initExecutor.shutdown()
+        super.onDestroy()
     }
 
     private fun resolveModelAsset(): String? {
         val list = assets.list("") ?: return null
         return when {
-            list.contains(MOCK_MODEL) -> MOCK_MODEL
             list.contains(PROD_MODEL) -> PROD_MODEL
+            list.contains(MOCK_MODEL) -> MOCK_MODEL
             else -> null
         }
     }
 
     companion object {
-        private const val TAG = "Gate0"
-        private const val INPUT_SIZE = 320
+        private const val TAG = "Gate1"
+        private const val UI_THROTTLE_MS = 500L
         private const val MOCK_MODEL = "mock_320_int8.tflite"
         private const val PROD_MODEL = "detector_320_int8.tflite"
     }
