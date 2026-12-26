@@ -1,6 +1,10 @@
 <resources>
     <string name="app_name">Alerta Peatonal</string>
-    <string name="phase1_title">Alerta Peatonal — Gate 1</string>
-    <string name="phase1_status_waiting">Iniciando perfilado de 4 GB RAM y cámara…</string>
-    <string name="phase1_btn_toggle">Iniciar / Detener Cámara</string>
+    <string name="btn_start">INICIAR DETECCIÓN</string>
+    <string name="btn_pause">PAUSAR DETECCIÓN</string>
+    <string name="btn_resume">REANUDAR DETECCIÓN</string>
+    <string name="btn_silent_off">MODO SILENCIO HÁPTICO: DESACTIVADO</string>
+    <string name="btn_silent_on">MODO SILENCIO HÁPTICO: ACTIVADO</string>
+    <string name="status_idle">Listo. Presiona arriba para iniciar.</string>
+    <string name="btn_open_settings">ABRIR AJUSTES DE PERMISO</string>
 </resources>

@@ -1,39 +1,78 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#000000"
-    android:orientation="vertical"
-    android:padding="24dp">
+    android:background="#000000">
 
-    <TextView
-        android:id="@+id/tvTitle"
+    <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="@string/phase1_title"
-        android:textColor="#FFD600"
-        android:textSize="24sp"
-        android:textStyle="bold" />
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:padding="12dp">
 
-    <TextView
-        android:id="@+id/tvStatus"
+        <TextView
+            android:id="@+id/tvTelemetryStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:importantForAccessibility="yes"
+            android:padding="8dp"
+            android:text="@string/status_idle"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btnOpenSettings"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:layout_marginBottom="8dp"
+            android:backgroundTint="#FFFFFF"
+            android:text="@string/btn_open_settings"
+            android:textColor="#000000"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <Button
+                android:id="@+id/btnPrimaryAction"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_marginBottom="10dp"
+                android:layout_weight="6"
+                android:backgroundTint="#FFD600"
+                android:text="@string/btn_start"
+                android:textColor="#000000"
+                android:textSize="26sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnSilentMode"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="4"
+                android:backgroundTint="#1E1E1E"
+                android:text="@string/btn_silent_off"
+                android:textColor="#FFFFFF"
+                android:textSize="20sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Escudo anti-toques accidentales en bolsillo/pecho tras 3s de operación activa -->
+    <View
+        android:id="@+id/shieldOverlay"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_marginTop="16dp"
-        android:layout_weight="1"
-        android:fontFamily="monospace"
-        android:text="@string/phase1_status_waiting"
-        android:textColor="#FFFFFF"
-        android:textSize="14sp" />
+        android:layout_height="match_parent"
+        android:background="#CC000000"
+        android:clickable="true"
+        android:contentDescription="Modo bolsillo activo. Mantén Volumen Abajo para pausar o usa TalkBack."
+        android:focusable="true"
+        android:visibility="gone" />
 
-    <Button
-        android:id="@+id/btnTogglePipeline"
-        android:layout_width="match_parent"
-        android:layout_height="72dp"
-        android:backgroundTint="#FFD600"
-        android:text="@string/phase1_btn_toggle"
-        android:textColor="#000000"
-        android:textSize="18sp"
-        android:textStyle="bold" />
-
-</LinearLayout>
+</FrameLayout>

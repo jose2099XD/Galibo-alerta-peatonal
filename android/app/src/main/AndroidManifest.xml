@@ -29,6 +29,11 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".service.DetectionForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="camera" />
+
     </application>
 
 </manifest>

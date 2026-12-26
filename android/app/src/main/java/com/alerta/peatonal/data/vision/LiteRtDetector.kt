@@ -4,9 +4,11 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import com.alerta.peatonal.domain.YoloOutputParser
+import com.alerta.peatonal.domain.model.ClassConfig
 import com.alerta.peatonal.domain.model.Detection
 import com.alerta.peatonal.domain.model.ModelContract
 import com.alerta.peatonal.domain.model.OutputLayout
+import com.alerta.peatonal.domain.model.RiskMetric
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.TensorBuffer
@@ -47,6 +49,7 @@ class LiteRtDetector(
 ) : Closeable {
 
     val contract: ModelContract = loadContract()
+    val resolvedContract: ModelContract
 
     private val inputSize = contract.inputSize
     private val inputFloatArray = FloatArray(inputSize * inputSize * 3)
@@ -89,6 +92,7 @@ class LiteRtDetector(
 
         val resolvedContract = resolveActualOutputContract(contract)
         parser = YoloOutputParser(resolvedContract)
+        this.resolvedContract = resolvedContract
 
         Log.i(
             TAG,
@@ -194,9 +198,11 @@ class LiteRtDetector(
         return when {
             outSize % DEFAULT_ANCHORS == 0 && outSize >= 5 * DEFAULT_ANCHORS -> {
                 val channels = outSize / DEFAULT_ANCHORS
+                val resolvedClasses = if (channels == 84) cocoMockClasses() else base.classes
                 base.copy(
                     outputLayout = OutputLayout.CHANNELS_FIRST_ANCHORS,
-                    outputShape = intArrayOf(1, channels, DEFAULT_ANCHORS)
+                    outputShape = intArrayOf(1, channels, DEFAULT_ANCHORS),
+                    classes = resolvedClasses
                 )
             }
             outSize % 6 == 0 && outSize > 0 -> {
@@ -208,6 +214,15 @@ class LiteRtDetector(
             else -> base
         }
     }
+
+    private fun cocoMockClasses(): Map<Int, ClassConfig> = mapOf(
+        0 to ClassConfig(0, "peaton", RiskMetric.HEIGHT, 0.42f, 0.68f),
+        2 to ClassConfig(2, "vehiculo", RiskMetric.SQRT_AREA, 0.38f, 0.58f),
+        5 to ClassConfig(5, "vehiculo", RiskMetric.SQRT_AREA, 0.38f, 0.58f),
+        7 to ClassConfig(7, "vehiculo", RiskMetric.SQRT_AREA, 0.38f, 0.58f),
+        9 to ClassConfig(9, "obstaculo_aereo", RiskMetric.MAX_DIM_UPPER_ROI, 0.16f, 0.28f),
+        11 to ClassConfig(11, "obstaculo_aereo", RiskMetric.MAX_DIM_UPPER_ROI, 0.16f, 0.28f)
+    )
 
     private fun loadContract(): ModelContract {
         return try {

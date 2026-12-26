@@ -12,6 +12,77 @@ enum class OutputLayout {
 }
 
 /**
+ * Métrica proyectiva específica por clase de obstáculo.
+ */
+enum class RiskMetric {
+    /** max(w, h) restringido al ROI superior (y1 <= 0.55, cx en 0.20..0.80). */
+    MAX_DIM_UPPER_ROI,
+
+    /** Altura normalizada (postes, columnas, peatones). */
+    HEIGHT,
+
+    /** Raíz cuadrada del área (vehículos). */
+    SQRT_AREA
+}
+
+data class ClassConfig(
+    val classId: Int,
+    val name: String,
+    val metric: RiskMetric,
+    val warnThreshold: Float,
+    val dangerThreshold: Float
+)
+
+enum class Sector {
+    LEFT,
+    CENTER,
+    RIGHT
+}
+
+enum class RiskLevel {
+    SAFE,
+    WARN,
+    DANGER
+}
+
+data class SpatialAlert(
+    val classId: Int,
+    val className: String,
+    val level: RiskLevel,
+    val sector: Sector,
+    val normalizedMetric: Float,
+    val score: Float,
+    val isEmergencyBypass: Boolean = false
+)
+
+/**
+ * Estados operativos de la máquina de estados finitos (Sección 3.2).
+ */
+enum class SystemState {
+    IDLE,
+    WARMING_UP,
+    ACTIVE_BALANCED,
+    ACTIVE_CONSERVATIVE,
+    ACTIVE_SURVIVAL,
+    LENS_BLOCKED,
+    PAUSED
+}
+
+enum class ThermalStatusLevel {
+    NONE,
+    LIGHT,
+    MODERATE,
+    SEVERE,
+    CRITICAL
+}
+
+enum class MemoryPressureLevel {
+    NORMAL,
+    RUNNING_LOW,
+    CRITICAL
+}
+
+/**
  * Perfil de rendimiento adaptado al hardware real de 4 GB RAM.
  */
 enum class PerformanceProfile(
@@ -38,7 +109,8 @@ data class ModelContract(
     val outputShape: IntArray = intArrayOf(1, 8, 2100),
     val confThreshold: Float = 0.35f,
     val iouThreshold: Float = 0.45f,
-    val maxDetections: Int = 20
+    val maxDetections: Int = 20,
+    val classes: Map<Int, ClassConfig> = defaultClasses()
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -49,7 +121,8 @@ data class ModelContract(
             outputShape.contentEquals(other.outputShape) &&
             confThreshold == other.confThreshold &&
             iouThreshold == other.iouThreshold &&
-            maxDetections == other.maxDetections
+            maxDetections == other.maxDetections &&
+            classes == other.classes
     }
 
     override fun hashCode(): Int {
@@ -60,7 +133,17 @@ data class ModelContract(
         result = 31 * result + confThreshold.hashCode()
         result = 31 * result + iouThreshold.hashCode()
         result = 31 * result + maxDetections
+        result = 31 * result + classes.hashCode()
         return result
+    }
+
+    companion object {
+        fun defaultClasses(): Map<Int, ClassConfig> = mapOf(
+            0 to ClassConfig(0, "obstaculo_aereo", RiskMetric.MAX_DIM_UPPER_ROI, 0.16f, 0.28f),
+            1 to ClassConfig(1, "poste_columna", RiskMetric.HEIGHT, 0.42f, 0.68f),
+            2 to ClassConfig(2, "vehiculo", RiskMetric.SQRT_AREA, 0.38f, 0.58f),
+            3 to ClassConfig(3, "peaton", RiskMetric.HEIGHT, 0.42f, 0.68f)
+        )
     }
 }
 

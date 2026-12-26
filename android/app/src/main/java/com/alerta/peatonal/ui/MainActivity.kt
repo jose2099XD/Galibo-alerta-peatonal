@@ -1,52 +1,87 @@
 package com.alerta.peatonal.ui
 
 import android.Manifest
-import android.app.ActivityManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.Debug
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
+import android.provider.Settings
+import android.view.KeyEvent
+import android.view.View
 import android.widget.Button
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.alerta.peatonal.R
-import com.alerta.peatonal.data.hardware.DeviceProfiler
-import com.alerta.peatonal.data.vision.CameraController
-import com.alerta.peatonal.data.vision.InferenceResult
-import com.alerta.peatonal.data.vision.LiteRtDetector
-import com.alerta.peatonal.domain.model.DeviceProfileResult
-import java.util.concurrent.Executors
+import com.alerta.peatonal.domain.model.SystemState
+import com.alerta.peatonal.service.DetectionForegroundService
+import com.alerta.peatonal.service.ServiceUiState
+import kotlinx.coroutines.launch
 
 /**
- * Fase 1 (Gate 1): Pipeline continuo Cámara RGBA -> LiteRT Zero-Alloc en 4 GB RAM.
- * Valida Total PSS <= 155 MB, rotación vertical y ausencia de serrucho de GC.
+ * Interfaz Zero-UI WCAG AAA en XML nativo (sin Compose) compatible con TalkBack.
+ *
+ * - Bloque superior (60 %): INICIAR / PAUSAR
+ * - Bloque inferior (40 %): MODO SILENCIO HÁPTICO
+ * - Modo escudo tras 3 s activo: atenúa brillo a 0.01f, bloquea toques de ropa y
+ *   permite pausar/reanudar con pulsación larga (>= 700 ms) de Volumen Abajo.
  */
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var tvStatus: TextView
-    private lateinit var btnTogglePipeline: Button
+    private lateinit var tvTelemetryStatus: TextView
+    private lateinit var btnOpenSettings: Button
+    private lateinit var btnPrimaryAction: Button
+    private lateinit var btnSilentMode: Button
+    private lateinit var shieldOverlay: View
 
-    private val initExecutor = Executors.newSingleThreadExecutor()
-    private var detector: LiteRtDetector? = null
-    private var cameraController: CameraController? = null
-    private var profileResult: DeviceProfileResult? = null
-    private var modelAssetName: String? = null
+    private var boundService: DetectionForegroundService? = null
+    private var isBound = false
+    private var isShielded = false
+    private var volDownPressStartMs = 0L
+    private var volDownHandledLongPress = false
 
-    @Volatile
-    private var isRunning = false
-    private var frameCount = 0L
-    private var lastUiUpdateMs = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val activateShieldRunnable = Runnable { setShieldMode(true) }
 
-    private val requestCameraPermission = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            startPipeline()
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val binder = service as? DetectionForegroundService.LocalBinder ?: return
+            val fgs = binder.getService()
+            boundService = fgs
+            isBound = true
+            observeServiceState(fgs)
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            boundService = null
+            isBound = false
+        }
+    }
+
+    private val requestPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val cameraGranted = results[Manifest.permission.CAMERA] == true || hasCameraPermission()
+        if (cameraGranted) {
+            btnOpenSettings.visibility = View.GONE
+            startAndBindDetectionService()
         } else {
-            tvStatus.text = "Permiso de cámara denegado. Habilítalo en Ajustes para Gate 1."
+            showPermissionBlockedGuidance()
         }
     }
 
@@ -54,161 +89,219 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        tvStatus = findViewById(R.id.tvStatus)
-        btnTogglePipeline = findViewById(R.id.btnTogglePipeline)
+        tvTelemetryStatus = findViewById(R.id.tvTelemetryStatus)
+        btnOpenSettings = findViewById(R.id.btnOpenSettings)
+        btnPrimaryAction = findViewById(R.id.btnPrimaryAction)
+        btnSilentMode = findViewById(R.id.btnSilentMode)
+        shieldOverlay = findViewById(R.id.shieldOverlay)
 
-        btnTogglePipeline.setOnClickListener {
-            if (isRunning) {
-                stopPipeline()
-                tvStatus.text = "Pipeline detenido."
-            } else {
-                ensurePermissionAndStart()
-            }
+        setupAccessibilityActions()
+
+        btnPrimaryAction.setOnClickListener {
+            onPrimaryActionPressed()
         }
 
-        ensurePermissionAndStart()
+        btnSilentMode.setOnClickListener {
+            boundService?.toggleSilentHapticMode()
+        }
+
+        btnOpenSettings.setOnClickListener {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null)
+            )
+            startActivity(intent)
+        }
+
+        // En modo escudo, ignorar toques accidentales simples de la ropa
+        shieldOverlay.setOnClickListener { }
+
+        bindService(
+            Intent(this, DetectionForegroundService::class.java),
+            serviceConnection,
+            Context.BIND_AUTO_CREATE
+        )
     }
 
-    private fun ensurePermissionAndStart() {
-        val granted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-
-        if (granted) {
-            startPipeline()
-        } else {
-            requestCameraPermission.launch(Manifest.permission.CAMERA)
+    private fun setupAccessibilityActions() {
+        ViewCompat.replaceAccessibilityAction(
+            shieldOverlay,
+            AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_CLICK,
+            "Pausar o reanudar detección"
+        ) { _, _ ->
+            boundService?.togglePauseResume()
+            true
         }
     }
 
-    private fun startPipeline() {
-        if (isRunning) return
-        val modelAsset = resolveModelAsset()
-        if (modelAsset == null) {
-            tvStatus.text = buildString {
-                appendLine("FALTA MODELO EN ASSETS")
-                appendLine("Copia mock_320_int8.tflite o detector_320_int8.tflite")
-                appendLine("en android/app/src/main/assets/")
-            }
+    private fun onPrimaryActionPressed() {
+        if (!hasCameraPermission()) {
+            requestRequiredPermissions()
             return
         }
-
-        modelAssetName = modelAsset
-        isRunning = true
-        tvStatus.text = "Perfilando hardware 4 GB RAM (2 vs 4 hilos)…"
-
-        initExecutor.execute {
-            try {
-                val profiler = DeviceProfiler(applicationContext)
-                val profile = profiler.profile(modelAsset)
-                val det = LiteRtDetector(
-                    context = applicationContext,
-                    modelAssetPath = modelAsset,
-                    numThreads = profile.optimalThreads
-                )
-                val cam = CameraController(
-                    context = applicationContext,
-                    detector = det,
-                    initialIntervalMs = profile.selectedProfile.intervalMs,
-                    onResult = { res, lensBlocked -> onInferenceFrame(res, lensBlocked) }
-                )
-
-                runOnUiThread {
-                    if (!isRunning || isDestroyed) {
-                        cam.stop()
-                        det.close()
-                        return@runOnUiThread
-                    }
-                    profileResult = profile
-                    detector = det
-                    cameraController = cam
-                    cam.start(this) { err ->
-                        tvStatus.text = "Error CameraX: ${err.message}"
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error iniciando pipeline Fase 1", e)
-                runOnUiThread {
-                    isRunning = false
-                    tvStatus.text = "Error init: ${e.javaClass.simpleName}: ${e.message}"
-                }
-            }
-        }
-    }
-
-    private fun onInferenceFrame(result: InferenceResult, lensBlocked: Boolean) {
-        frameCount++
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastUiUpdateMs < UI_THROTTLE_MS) return
-        lastUiUpdateMs = now
-
-        val profile = profileResult ?: return
-        val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
-        val memInfo = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(memInfo)
-        val pssMb = Debug.getPss() / 1024.0
-        val availMb = memInfo.availMem / (1024L * 1024L)
-
-        val topSummary = if (lensBlocked) {
-            "LENTE CUBIERTO (inferencia pausada)"
-        } else if (result.count > 0) {
-            val d = result.detections[0]
-            "cls=${d.classId} score=${"%.2f".format(d.score)} " +
-                "[${"%.2f".format(d.x1)},${"%.2f".format(d.y1)}-${"%.2f".format(d.x2)},${"%.2f".format(d.y2)}]"
+        val fgs = boundService
+        if (fgs == null || fgs.uiState.value.systemState == SystemState.IDLE) {
+            startAndBindDetectionService()
         } else {
-            "Sin detecciones"
+            fgs.togglePauseResume()
         }
+    }
 
-        val text = buildString {
-            appendLine("GATE 1 — PIPELINE ZERO-ALLOC ACTIVO")
-            appendLine("Modelo: $modelAssetName | Frames: $frameCount")
-            appendLine("Perfil: ${profile.selectedProfile} (${profile.optimalThreads}T, ${profile.selectedProfile.intervalMs}ms)")
-            appendLine("Warmup: 2T=${"%.1f".format(profile.latency2ThreadsMs)}ms | 4T=${"%.1f".format(profile.latency4ThreadsMs)}ms")
-            appendLine("PSS: ${"%.1f".format(pssMb)} MB | Avail: $availMb / ${profile.totalMemMb} MB")
-            appendLine(
-                "e2e=${"%.1f".format(result.totalMs)}ms " +
-                    "(pre=${"%.1f".format(result.preprocessMs)}, " +
-                    "inf=${"%.1f".format(result.inferMs)}, " +
-                    "nms=${"%.1f".format(result.parseMs)})"
-            )
-            appendLine("Detecciones: ${result.count} | Top: $topSummary")
-        }
+    private fun startAndBindDetectionService() {
+        val intent = Intent(this, DetectionForegroundService::class.java)
+            .setAction(DetectionForegroundService.ACTION_START)
+        ContextCompat.startForegroundService(this, intent)
+        boundService?.startDetection()
+    }
 
-        runOnUiThread {
-            if (isRunning) {
-                tvStatus.text = text
+    private fun observeServiceState(fgs: DetectionForegroundService) {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                fgs.uiState.collect { ui ->
+                    renderUiState(ui)
+                }
             }
         }
     }
 
-    private fun stopPipeline() {
-        isRunning = false
-        cameraController?.stop()
-        cameraController = null
-        detector?.close()
-        detector = null
+    private fun renderUiState(ui: ServiceUiState) {
+        val isActive = ui.systemState == SystemState.ACTIVE_BALANCED ||
+            ui.systemState == SystemState.ACTIVE_CONSERVATIVE ||
+            ui.systemState == SystemState.ACTIVE_SURVIVAL ||
+            ui.systemState == SystemState.LENS_BLOCKED ||
+            ui.systemState == SystemState.WARMING_UP
+
+        when (ui.systemState) {
+            SystemState.IDLE -> {
+                btnPrimaryAction.setText(R.string.btn_start)
+                ViewCompat.setStateDescription(btnPrimaryAction, "Detenido")
+                scheduleShield(false)
+            }
+            SystemState.PAUSED -> {
+                btnPrimaryAction.setText(R.string.btn_resume)
+                ViewCompat.setStateDescription(btnPrimaryAction, "En pausa")
+                scheduleShield(false)
+            }
+            else -> {
+                btnPrimaryAction.setText(R.string.btn_pause)
+                ViewCompat.setStateDescription(btnPrimaryAction, "Activo en ${ui.systemState}")
+                scheduleShield(true)
+            }
+        }
+
+        if (ui.isSilentHapticMode) {
+            btnSilentMode.setText(R.string.btn_silent_on)
+            ViewCompat.setStateDescription(btnSilentMode, "Silencio háptico activado")
+        } else {
+            btnSilentMode.setText(R.string.btn_silent_off)
+            ViewCompat.setStateDescription(btnSilentMode, "Silencio háptico desactivado")
+        }
+
+        val alertStr = ui.lastAlert?.let {
+            "${it.level} ${it.className} (${it.sector})"
+        } ?: "Ninguna"
+
+        tvTelemetryStatus.text = if (ui.errorMessage != null) {
+            ui.errorMessage
+        } else if (!isActive && ui.systemState == SystemState.IDLE) {
+            getString(R.string.status_idle)
+        } else {
+            buildString {
+                appendLine("Estado: ${ui.systemState} | Perfil: ${ui.profile.intervalMs}ms")
+                appendLine(
+                    "PSS: ${"%.1f".format(ui.lastPssMb)} MB | Avail: ${ui.availMemMb} MB | " +
+                        "Temp: ${"%.1f".format(ui.batteryTempC)} °C"
+                )
+                append("e2e: ${"%.1f".format(ui.lastE2eMs)} ms | Frames: ${ui.frameCount} | Alerta: $alertStr")
+            }
+        }
+    }
+
+    private fun scheduleShield(enable: Boolean) {
+        mainHandler.removeCallbacks(activateShieldRunnable)
+        if (enable) {
+            if (!isShielded) {
+                mainHandler.postDelayed(activateShieldRunnable, SHIELD_DELAY_MS)
+            }
+        } else {
+            setShieldMode(false)
+        }
+    }
+
+    private fun setShieldMode(enabled: Boolean) {
+        isShielded = enabled
+        shieldOverlay.visibility = if (enabled) View.VISIBLE else View.GONE
+        val lp = window.attributes
+        lp.screenBrightness = if (enabled) SHIELD_BRIGHTNESS else -1f
+        window.attributes = lp
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && boundService != null) {
+            if (event?.repeatCount == 0) {
+                volDownPressStartMs = SystemClock.elapsedRealtime()
+                volDownHandledLongPress = false
+            } else if (!volDownHandledLongPress &&
+                (SystemClock.elapsedRealtime() - volDownPressStartMs) >= VOL_DOWN_LONG_PRESS_MS
+            ) {
+                volDownHandledLongPress = true
+                boundService?.togglePauseResume()
+            }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && boundService != null) {
+            if (!volDownHandledLongPress &&
+                (SystemClock.elapsedRealtime() - volDownPressStartMs) >= VOL_DOWN_LONG_PRESS_MS
+            ) {
+                boundService?.togglePauseResume()
+            }
+            volDownPressStartMs = 0L
+            volDownHandledLongPress = false
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun requestRequiredPermissions() {
+        val perms = mutableListOf(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        requestPermissionsLauncher.launch(perms.toTypedArray())
+    }
+
+    private fun showPermissionBlockedGuidance() {
+        val permanentlyDenied =
+            !ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.CAMERA)
+        if (permanentlyDenied) {
+            tvTelemetryStatus.text =
+                "Permiso de cámara denegado permanentemente. Ábrelo en Ajustes > Permisos > Cámara."
+            btnOpenSettings.visibility = View.VISIBLE
+        } else {
+            tvTelemetryStatus.text = "Se requiere permiso de cámara para detectar obstáculos."
+        }
     }
 
     override fun onDestroy() {
-        stopPipeline()
-        initExecutor.shutdown()
+        mainHandler.removeCallbacks(activateShieldRunnable)
+        if (isBound) {
+            unbindService(serviceConnection)
+            isBound = false
+        }
         super.onDestroy()
     }
 
-    private fun resolveModelAsset(): String? {
-        val list = assets.list("") ?: return null
-        return when {
-            list.contains(PROD_MODEL) -> PROD_MODEL
-            list.contains(MOCK_MODEL) -> MOCK_MODEL
-            else -> null
-        }
-    }
-
     companion object {
-        private const val TAG = "Gate1"
-        private const val UI_THROTTLE_MS = 500L
-        private const val MOCK_MODEL = "mock_320_int8.tflite"
-        private const val PROD_MODEL = "detector_320_int8.tflite"
+        private const val SHIELD_DELAY_MS = 3000L
+        private const val SHIELD_BRIGHTNESS = 0.01f
+        private const val VOL_DOWN_LONG_PRESS_MS = 700L
     }
 }
