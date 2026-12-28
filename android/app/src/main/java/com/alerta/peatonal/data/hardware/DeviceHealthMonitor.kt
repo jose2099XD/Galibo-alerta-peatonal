@@ -29,9 +29,11 @@ class DeviceHealthMonitor(
     private val appContext = context.applicationContext
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val activityManager = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+    private val batteryManager = appContext.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
 
     private var currentThermalStatus: ThermalStatusLevel = mapThermalStatus(powerManager.currentThermalStatus)
     private var currentBatteryTempC: Float = readStickyBatteryTempC()
+    private var currentBatteryPct: Int = readBatteryPct()
     private var isRegistered = false
 
     private val thermalListener = PowerManager.OnThermalStatusChangedListener { status ->
@@ -43,6 +45,11 @@ class DeviceHealthMonitor(
         override fun onReceive(ctx: Context?, intent: Intent?) {
             if (intent == null) return
             val tenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
+            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+            if (level >= 0 && scale > 0) {
+                currentBatteryPct = (level * 100) / scale
+            }
             if (tenths > 0) {
                 currentBatteryTempC = tenths / 10.0f
                 onThermalChanged(currentThermalStatus, currentBatteryTempC)
@@ -91,7 +98,22 @@ class DeviceHealthMonitor(
         return info.availMem / BYTES_PER_MB
     }
 
+    fun readTotalMemMb(): Long {
+        val info = ActivityManager.MemoryInfo()
+        activityManager.getMemoryInfo(info)
+        return info.totalMem / BYTES_PER_MB
+    }
+
     fun currentTemperatureC(): Float = currentBatteryTempC
+
+    fun currentThermalLevel(): ThermalStatusLevel = currentThermalStatus
+
+    fun currentBatteryPercent(): Int = currentBatteryPct
+
+    private fun readBatteryPct(): Int {
+        val pct = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        return if (pct in 0..100) pct else -1
+    }
 
     private fun readStickyBatteryTempC(): Float {
         val sticky = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))

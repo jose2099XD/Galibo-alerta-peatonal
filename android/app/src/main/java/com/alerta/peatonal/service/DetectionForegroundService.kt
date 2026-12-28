@@ -36,10 +36,12 @@ import com.alerta.peatonal.domain.model.DeviceProfileResult
 import com.alerta.peatonal.domain.model.PerformanceProfile
 import com.alerta.peatonal.domain.model.SpatialAlert
 import com.alerta.peatonal.domain.model.SystemState
+import com.alerta.peatonal.domain.model.ThermalStatusLevel
 import com.alerta.peatonal.ui.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
 import java.util.concurrent.Executors
 
 data class ServiceUiState(
@@ -48,10 +50,15 @@ data class ServiceUiState(
     val isSilentHapticMode: Boolean = false,
     val modelAsset: String? = null,
     val profileResult: DeviceProfileResult? = null,
+    val threads: Int = 2,
+    val fps: Double = 0.0,
+    val lastInferMs: Double = 0.0,
     val lastE2eMs: Double = 0.0,
     val lastPssMb: Double = 0.0,
     val availMemMb: Long = 0L,
     val batteryTempC: Float = 0f,
+    val ambientTempC: Float = 25.0f,
+    val thermalStatus: ThermalStatusLevel = ThermalStatusLevel.NONE,
     val lastAlert: SpatialAlert? = null,
     val frameCount: Long = 0L,
     val errorMessage: String? = null
@@ -85,7 +92,12 @@ class DetectionForegroundService : LifecycleService() {
 
     private var frameCount = 0L
     private var lastFrameDeliveredMs = 0L
+    private var prevFrameMs = 0L
+    private var smoothedFps = 0.0
     private var cameraStartedMs = 0L
+    @Volatile
+    private var ambientTempC = 25.0f
+    private var activeThreads = 2
 
     private val watchdogRunnable = object : Runnable {
         override fun run() {
@@ -182,6 +194,7 @@ class DetectionForegroundService : LifecycleService() {
                     detector = det
                     riskEvaluator = evaluator
                     cameraController = cam
+                    activeThreads = profile.optimalThreads
                     healthMonitor?.start()
 
                     val decision = governor.onWarmupComplete(profile)
@@ -245,6 +258,17 @@ class DetectionForegroundService : LifecycleService() {
         return next
     }
 
+    fun setAmbientTempC(tempC: Float) {
+        ambientTempC = tempC
+        _uiState.value = _uiState.value.copy(ambientTempC = tempC)
+    }
+
+    fun prepareTelemetryCsvForExport(): File? {
+        val logger = telemetryLogger ?: return null
+        logger.flushBlocking()
+        return logger.getLogFile().takeIf { it.exists() }
+    }
+
     fun stopDetection() {
         mainHandler.removeCallbacks(watchdogRunnable)
         applyDecision(governor.onStopRequested())
@@ -254,14 +278,20 @@ class DetectionForegroundService : LifecycleService() {
         detector = null
         riskEvaluator = null
         healthMonitor?.close()
-        telemetryLogger?.flush()
+        telemetryLogger?.flushAsync()
         releaseWakeLock()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun onFrameAnalyzed(result: InferenceResult, lensBlocked: Boolean) {
-        lastFrameDeliveredMs = SystemClock.elapsedRealtime()
+        val nowMs = SystemClock.elapsedRealtime()
+        if (prevFrameMs > 0L && nowMs > prevFrameMs) {
+            val instFps = 1000.0 / (nowMs - prevFrameMs).toDouble()
+            smoothedFps = if (smoothedFps == 0.0) instFps else (0.8 * smoothedFps + 0.2 * instFps)
+        }
+        prevFrameMs = nowMs
+        lastFrameDeliveredMs = nowMs
         frameCount++
 
         val prevState = governor.state
@@ -281,28 +311,45 @@ class DetectionForegroundService : LifecycleService() {
         }
 
         val pssMb = Debug.getPss() / 1024.0
+        val totalRamMb = healthMonitor?.readTotalMemMb() ?: 0L
         val availMb = healthMonitor?.readAvailMemMb() ?: 0L
         val tempC = healthMonitor?.currentTemperatureC() ?: 0f
+        val thermalStatus = healthMonitor?.currentThermalLevel() ?: ThermalStatusLevel.NONE
+        val battPct = healthMonitor?.currentBatteryPercent() ?: -1
 
         telemetryLogger?.record(
-            timestampMs = lastFrameDeliveredMs,
-            state = decision.state,
-            e2eMs = result.totalMs,
+            timestampMs = System.currentTimeMillis(),
+            totalRamMb = totalRamMb,
+            availRamMb = availMb,
             pssMb = pssMb,
-            availMb = availMb,
-            tempC = tempC,
-            alertLevel = alert?.level,
-            alertClass = alert?.className,
-            sector = alert?.sector
+            ambientC = ambientTempC,
+            state = decision.state,
+            threads = activeThreads,
+            fps = smoothedFps,
+            inferMs = result.inferMs,
+            e2eMs = result.totalMs,
+            battC = tempC,
+            thermalStatus = thermalStatus,
+            battPct = battPct,
+            topClass = alert?.className,
+            metric = alert?.normalizedMetric ?: 0f,
+            sector = alert?.sector,
+            zone = alert?.level,
+            alertEmitted = alert != null
         )
 
         _uiState.value = _uiState.value.copy(
             systemState = decision.state,
             profile = decision.profile,
+            threads = activeThreads,
+            fps = smoothedFps,
+            lastInferMs = result.inferMs,
             lastE2eMs = result.totalMs,
             lastPssMb = pssMb,
             availMemMb = availMb,
             batteryTempC = tempC,
+            ambientTempC = ambientTempC,
+            thermalStatus = thermalStatus,
             lastAlert = alert,
             frameCount = frameCount
         )
@@ -316,15 +363,17 @@ class DetectionForegroundService : LifecycleService() {
     ) {
         cameraController?.targetIntervalMs = decision.profile.intervalMs
         if (decision.shouldFlushTelemetry) {
-            telemetryLogger?.flush()
+            telemetryLogger?.flushAsync()
         }
         val curr = _uiState.value
         _uiState.value = curr.copy(
             systemState = decision.state,
             profile = decision.profile,
+            threads = activeThreads,
             profileResult = profileResult ?: curr.profileResult,
             batteryTempC = tempC ?: curr.batteryTempC,
-            availMemMb = availMb ?: curr.availMemMb
+            availMemMb = availMb ?: curr.availMemMb,
+            thermalStatus = healthMonitor?.currentThermalLevel() ?: curr.thermalStatus
         )
         updateNotification(decision.state)
     }

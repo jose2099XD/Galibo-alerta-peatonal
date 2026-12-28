@@ -15,13 +15,17 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.lifecycle.Lifecycle
@@ -48,6 +52,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPrimaryAction: Button
     private lateinit var btnSilentMode: Button
     private lateinit var shieldOverlay: View
+    private lateinit var debugHotspot: View
+    private lateinit var debugPanel: LinearLayout
+    private lateinit var tvDebugMetrics: TextView
+    private lateinit var etAmbientTemp: EditText
+    private lateinit var btnApplyAmbient: Button
+    private lateinit var btnExportCsv: Button
+    private lateinit var btnCloseDebug: Button
 
     private var boundService: DetectionForegroundService? = null
     private var isBound = false
@@ -57,6 +68,7 @@ class MainActivity : AppCompatActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activateShieldRunnable = Runnable { setShieldMode(true) }
+    private val openDebugPanelRunnable = Runnable { showDebugPanel(true) }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -94,8 +106,16 @@ class MainActivity : AppCompatActivity() {
         btnPrimaryAction = findViewById(R.id.btnPrimaryAction)
         btnSilentMode = findViewById(R.id.btnSilentMode)
         shieldOverlay = findViewById(R.id.shieldOverlay)
+        debugHotspot = findViewById(R.id.debugHotspot)
+        debugPanel = findViewById(R.id.debugPanel)
+        tvDebugMetrics = findViewById(R.id.tvDebugMetrics)
+        etAmbientTemp = findViewById(R.id.etAmbientTemp)
+        btnApplyAmbient = findViewById(R.id.btnApplyAmbient)
+        btnExportCsv = findViewById(R.id.btnExportCsv)
+        btnCloseDebug = findViewById(R.id.btnCloseDebug)
 
         setupAccessibilityActions()
+        setupDebugPanelControls()
 
         btnPrimaryAction.setOnClickListener {
             onPrimaryActionPressed()
@@ -215,6 +235,64 @@ class MainActivity : AppCompatActivity() {
                 append("e2e: ${"%.1f".format(ui.lastE2eMs)} ms | Frames: ${ui.frameCount} | Alerta: $alertStr")
             }
         }
+
+        if (debugPanel.visibility == View.VISIBLE) {
+            tvDebugMetrics.text = buildString {
+                appendLine("FPS: ${"%.2f".format(ui.fps)} | infer: ${"%.1f".format(ui.lastInferMs)} ms | e2e: ${"%.1f".format(ui.lastE2eMs)} ms")
+                appendLine("PSS: ${"%.1f".format(ui.lastPssMb)} MB | Avail: ${ui.availMemMb} MB")
+                appendLine("Estado: ${ui.systemState} | Perfil: ${ui.profile} (${ui.threads}T)")
+                append("Térmico: ${ui.thermalStatus} | Batt: ${"%.1f".format(ui.batteryTempC)} °C | Amb: ${"%.1f".format(ui.ambientTempC)} °C")
+            }
+        }
+    }
+
+    private fun setupDebugPanelControls() {
+        debugHotspot.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    mainHandler.postDelayed(openDebugPanelRunnable, DEBUG_HOLD_MS)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(openDebugPanelRunnable)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        btnApplyAmbient.setOnClickListener {
+            val parsed = etAmbientTemp.text.toString().toFloatOrNull()
+            if (parsed != null) {
+                boundService?.setAmbientTempC(parsed)
+            }
+        }
+
+        btnExportCsv.setOnClickListener {
+            exportTelemetryCsv()
+        }
+
+        btnCloseDebug.setOnClickListener {
+            showDebugPanel(false)
+        }
+    }
+
+    private fun showDebugPanel(show: Boolean) {
+        debugPanel.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            setShieldMode(false)
+        }
+    }
+
+    private fun exportTelemetryCsv() {
+        val file = boundService?.prepareTelemetryCsvForExport() ?: return
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/csv"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(shareIntent, "Exportar telemetría CSV"))
     }
 
     private fun scheduleShield(enable: Boolean) {
@@ -292,6 +370,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(activateShieldRunnable)
+        mainHandler.removeCallbacks(openDebugPanelRunnable)
         if (isBound) {
             unbindService(serviceConnection)
             isBound = false
@@ -303,5 +382,6 @@ class MainActivity : AppCompatActivity() {
         private const val SHIELD_DELAY_MS = 3000L
         private const val SHIELD_BRIGHTNESS = 0.01f
         private const val VOL_DOWN_LONG_PRESS_MS = 700L
+        private const val DEBUG_HOLD_MS = 5000L
     }
 }
